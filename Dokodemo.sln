@@ -1,0 +1,36 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{843B625E-98C5-4833-9136-C93F422D9CC1}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Dokodemo", "src\Dokodemo\Dokodemo.csproj", "{4C614B23-6F2E-4248-99B4-EC2B4850EC6F}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{ADB48411-2335-401B-A83C-40CEFB775BC0}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Dokodemo.Tests", "tests\Dokodemo.Tests\Dokodemo.Tests.csproj", "{D7E71AF4-1340-4614-B09F-1E28A987246A}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{4C614B23-6F2E-4248-99B4-EC2B4850EC6F}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{4C614B23-6F2E-4248-99B4-EC2B4850EC6F}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{4C614B23-6F2E-4248-99B4-EC2B4850EC6F}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{4C614B23-6F2E-4248-99B4-EC2B4850EC6F}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D7E71AF4-1340-4614-B09F-1E28A987246A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D7E71AF4-1340-4614-B09F-1E28A987246A}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D7E71AF4-1340-4614-B09F-1E28A987246A}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D7E71AF4-1340-4614-B09F-1E28A987246A}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{4C614B23-6F2E-4248-99B4-EC2B4850EC6F} = {843B625E-98C5-4833-9136-C93F422D9CC1}
+		{D7E71AF4-1340-4614-B09F-1E28A987246A} = {ADB48411-2335-401B-A83C-40CEFB775BC0}
+	EndGlobalSection
+EndGlobal

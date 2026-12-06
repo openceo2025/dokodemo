@@ -1,0 +1,7 @@
+bin/
+obj/
+*.pdb
+*.user
+.vs/
+# 配布用の exe は GitHub の Releases に置く (リポジトリには入れない)
+dist/

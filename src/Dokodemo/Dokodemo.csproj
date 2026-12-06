@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <AssemblyName>Dokodemo</AssemblyName>
+    <RootNamespace>Dokodemo</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>Dokodemo</Product>
+    <Description>1組のマウスとキーボードで2台の Windows PC を操作するアプリ</Description>
+    <Authors>openceo2025</Authors>
+    <Copyright>Copyright (c) 2026 openceo2025</Copyright>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Dokodemo.Tests" />
+  </ItemGroup>
+
+</Project>
