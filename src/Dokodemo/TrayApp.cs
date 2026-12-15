@@ -25,6 +25,14 @@ internal sealed class TrayApp : ApplicationContext
         bool firstRun = !AppSettings.Exists;
         _settings = AppSettings.Load();
         ClipboardSync.CleanupOldReceived();
+        try
+        {
+            Autostart.Repair();
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        {
+            // 直せなくても動作には関係しない
+        }
 
         _link = new PeerLink(_settings);
         _clip = new ClipboardSync(_host, _link, () => _settings, Notify);

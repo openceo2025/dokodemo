@@ -1,14 +1,10 @@
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using Microsoft.Win32;
 
 namespace Dokodemo;
 
 internal sealed class SettingsForm : Form
 {
-    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    const string RunValue = "Dokodemo";
-
     readonly TextBox _peer = new() { Width = 220, PlaceholderText = "例: 192.168.1.20" };
     readonly NumericUpDown _port = new() { Minimum = 1024, Maximum = 65535, Width = 90 };
     readonly TextBox _password = new() { Width = 220, UseSystemPasswordChar = true, PlaceholderText = "両方のPCで同じものを入力" };
@@ -55,7 +51,7 @@ internal sealed class SettingsForm : Form
         _image.Checked = current.SyncImage;
         _files.Checked = current.SyncFiles;
         _maxMb.Value = Math.Clamp(current.MaxFileTransferMB, 1, 100_000);
-        _autostart.Checked = IsAutostartEnabled();
+        _autostart.Checked = Autostart.IsEnabled();
         _editor.Side = current.Side;
         _editor.SetRange(current.RangeStart, current.RangeEnd);
         _side.SelectedIndexChanged += (_, _) => _editor.Side = Sides[_side.SelectedIndex].side;
@@ -260,23 +256,13 @@ internal sealed class SettingsForm : Form
         Result.SyncImage = _image.Checked;
         Result.SyncFiles = _files.Checked;
         Result.MaxFileTransferMB = (int)_maxMb.Value;
-        SetAutostart(_autostart.Checked);
-    }
-
-    static bool IsAutostartEnabled()
-    {
-        using var key = Registry.CurrentUser.OpenSubKey(RunKey);
-        return key?.GetValue(RunValue) is string;
-    }
-
-    static void SetAutostart(bool enabled)
-    {
-        if (enabled == IsAutostartEnabled())
-            return;
-        using var key = Registry.CurrentUser.CreateSubKey(RunKey);
-        if (enabled)
-            key.SetValue(RunValue, $"\"{Environment.ProcessPath}\"");
-        else
-            key.DeleteValue(RunValue, throwOnMissingValue: false);
+        try
+        {
+            Autostart.Set(_autostart.Checked);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        {
+            MessageBox.Show($"自動起動の設定を書き込めませんでした。\n\n{ex.Message}", "Dokodemo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 }
