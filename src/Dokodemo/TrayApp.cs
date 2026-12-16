@@ -11,6 +11,8 @@ internal sealed class TrayApp : ApplicationContext
     readonly CursorHider _hider = new();
     readonly ToolStripMenuItem _statusItem = new() { Enabled = false };
     readonly Thread _watchdog;
+    readonly Thread _pump;
+    readonly HookGuard _hookGuard = new();
     readonly ManualResetEventSlim _stopping = new();
     readonly NoticeThrottle _notices = new();
     readonly PeerLink _link;
@@ -53,7 +55,11 @@ internal sealed class TrayApp : ApplicationContext
             _switcher.OnDisconnected();
             UpdateStatusAsync();
         };
-        _link.Log += Notify;
+        _link.Log += message =>
+        {
+            DiagLog.Write(message);
+            Notify(message);
+        };
         _switcher.ModeChanged += UpdateStatusAsync;
         _switcher.PeerStateChanged += UpdateStatusAsync;
         _switcher.Notice += Notify;
@@ -72,12 +78,14 @@ internal sealed class TrayApp : ApplicationContext
         };
         SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
         _watchdog = new Thread(WatchdogLoop) { IsBackground = true, Name = "Watchdog", Priority = ThreadPriority.AboveNormal };
+        _pump = new Thread(PumpLoop) { IsBackground = true, Name = "Pump", Priority = ThreadPriority.AboveNormal };
 
         var menu = new ContextMenuStrip();
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripMenuItem($"戻れなくなったら: {ReclaimHotkey.Text}") { Enabled = false });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("設定...", null, (_, _) => ShowSettings());
+        menu.Items.Add("動作の記録 (ログ) のフォルダーを開く", null, (_, _) => OpenLogFolder());
         if (!IsElevated)
             menu.Items.Add("管理者として実行し直す (タスク マネージャーなども操作できるようにする)", null, (_, _) => RestartElevated());
         menu.Items.Add("終了", null, (_, _) => ExitThread());
@@ -88,6 +96,7 @@ internal sealed class TrayApp : ApplicationContext
         _hooks.Start();
         _link.Start();
         _watchdog.Start();
+        _pump.Start();
         UpdateStatus();
 
         if (firstRun)
@@ -100,7 +109,6 @@ internal sealed class TrayApp : ApplicationContext
     /// </summary>
     void WatchdogLoop()
     {
-        long lastRefresh = Environment.TickCount64;
         while (!_stopping.Wait(200))
         {
             try
@@ -108,20 +116,59 @@ internal sealed class TrayApp : ApplicationContext
                 _switcher.Tick(_link.SilenceMs);
 
                 // 入力がフックを通らずに届いていたら、Windows にフックを外されている。付け直す。
-                // 操作中は、キーボードのフックだけが外れて強制復帰キーが効かなくなるのを防ぐため、定期的にも付け直す
-                long now = Environment.TickCount64;
+                // 操作中は、キーボードのフックだけが外れて強制復帰キーが効かなくなるのを防ぐため、定期的にも付け直す。
+                // 付け直しても入力がフックを通らないときは、キーボードが相手に届かないので手元に戻す (HookGuard)
                 bool missed = _hooks.MissedInput();
-                bool periodic = _switcher.Mode == Mode.Controlling && now - lastRefresh >= 3000;
-                if ((missed || periodic) && now - lastRefresh >= 1000)
+                bool controlling = _switcher.Mode == Mode.Controlling;
+                switch (_hookGuard.Next(Environment.TickCount64, missed, controlling))
                 {
-                    _hooks.Refresh();
-                    lastRefresh = now;
+                    case HookAction.Refresh:
+                        if (missed)
+                            DiagLog.WriteThrottled("missed", $"入力がフックを通らなかったので付け直す ({(controlling ? "操作中" : "操作中でない")}、{Native.ForegroundDescription()})", 5000);
+                        _hooks.Refresh();
+                        break;
+                    case HookAction.Reclaim:
+                        _switcher.ReclaimInputLost();
+                        _hooks.Refresh();
+                        break;
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // 見張りは止めない
+                DiagLog.WriteThrottled("watchdog", $"見張りで例外: {ex.GetType().Name} {ex.Message}");
             }
+        }
+    }
+
+    /// <summary>
+    /// 速い見張り。操作中は短い間隔で回し、まとめて送るマウスの動きの残りを送り、
+    /// 入力フックを使わずに強制復帰キーを見つける。操作中でなければゆっくり回る。
+    /// </summary>
+    void PumpLoop()
+    {
+        while (!_stopping.Wait(_switcher.Mode == Mode.Controlling ? 4 : 100))
+        {
+            try
+            {
+                _switcher.Pump();
+            }
+            catch (Exception ex)
+            {
+                DiagLog.WriteThrottled("pump", $"速い見張りで例外: {ex.GetType().Name} {ex.Message}");
+            }
+        }
+    }
+
+    static void OpenLogFolder()
+    {
+        try
+        {
+            Directory.CreateDirectory(DiagLog.Folder);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{DiagLog.Folder}\"") { UseShellExecute = true });
+        }
+        catch (Exception)
+        {
         }
     }
 
@@ -226,12 +273,15 @@ internal sealed class TrayApp : ApplicationContext
         SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
         _stopping.Set();
         _watchdog.Join(1000);
+        _pump.Join(1000);
         _hooks.Dispose();
         _link.Dispose();
         _tray.Visible = false;
         _tray.Dispose();
         _hider.Dispose();
         _host.Dispose();
+        DiagLog.Write("終了");
+        DiagLog.Flush();
         base.ExitThreadCore();
     }
 

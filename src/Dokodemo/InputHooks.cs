@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Dokodemo;
@@ -85,7 +86,11 @@ internal sealed class InputHooks : IDisposable
     {
         var module = Native.GetModuleHandle(null);
         var mouse = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _mouseProc, module, 0);
+        if (mouse == 0)
+            DiagLog.WriteThrottled("hook-mouse-fail", $"マウスのフックを付けられない (エラー {Marshal.GetLastWin32Error()})");
         var key = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, _keyProc, module, 0);
+        if (key == 0)
+            DiagLog.WriteThrottled("hook-key-fail", $"キーボードのフックを付けられない (エラー {Marshal.GetLastWin32Error()})");
         if (mouse != 0)
         {
             if (_mouseHook != 0)
@@ -125,36 +130,45 @@ internal sealed class InputHooks : IDisposable
     /// <summary>最後の入力の時刻が、フックが最後に呼ばれた時刻より明らかに後か (TickCount の一周も考える)。</summary>
     public static bool IsMissed(int lastInputTick, int lastHookTick) => unchecked(lastInputTick - lastHookTick) > MissThresholdMs;
 
-    nint MouseProc(int nCode, nint wParam, nint lParam)
+    // フックの中ではメモリを確保しない (ガベージコレクションで止まる時間を減らし、Windows にフックを外されにくくする)。
+    // 構造体はポインタから直接読む
+    unsafe nint MouseProc(int nCode, nint wParam, nint lParam)
     {
         if (nCode >= 0)
         {
             Volatile.Write(ref _lastEventTick, Environment.TickCount);
-            var info = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
+            var info = *(Native.MSLLHOOKSTRUCT*)lParam;
             if (info.dwExtraInfo != InputInjector.Signature)
             {
+                long t0 = Stopwatch.GetTimestamp();
                 try
                 {
                     if (_onMouse((int)wParam, new Point(info.pt.X, info.pt.Y), info.mouseData))
                         return 1;
                 }
-                catch
+                catch (Exception ex)
                 {
                     // フック内の例外で入力を止めない
+                    DiagLog.WriteThrottled("mouse-hook-error", $"マウスのフックで例外: {ex.GetType().Name} {ex.Message}");
+                }
+                finally
+                {
+                    CheckSlow(t0, "マウス");
                 }
             }
         }
         return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
     }
 
-    nint KeyProc(int nCode, nint wParam, nint lParam)
+    unsafe nint KeyProc(int nCode, nint wParam, nint lParam)
     {
         if (nCode >= 0)
         {
             Volatile.Write(ref _lastEventTick, Environment.TickCount);
-            var info = Marshal.PtrToStructure<Native.KBDLLHOOKSTRUCT>(lParam);
+            var info = *(Native.KBDLLHOOKSTRUCT*)lParam;
             if (info.dwExtraInfo != InputInjector.Signature)
             {
+                long t0 = Stopwatch.GetTimestamp();
                 try
                 {
                     bool up = (info.flags & Native.LLKHF_UP) != 0;
@@ -162,12 +176,25 @@ internal sealed class InputHooks : IDisposable
                     if (_onKey((int)info.vkCode, (int)info.scanCode, up, extended))
                         return 1;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    DiagLog.WriteThrottled("key-hook-error", $"キーボードのフックで例外: {ex.GetType().Name} {ex.Message}");
+                }
+                finally
+                {
+                    CheckSlow(t0, "キーボード");
                 }
             }
         }
         return Native.CallNextHookEx(_keyHook, nCode, wParam, lParam);
+    }
+
+    /// <summary>フックの処理に時間がかかったら記録する (長すぎると Windows にフックを外される)。</summary>
+    static void CheckSlow(long startTimestamp, string kind)
+    {
+        var ms = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+        if (ms >= 50)
+            DiagLog.WriteThrottled("slow-hook-" + kind, $"{kind}のフックの処理に {ms:F0} ms かかった");
     }
 
     public void Dispose()

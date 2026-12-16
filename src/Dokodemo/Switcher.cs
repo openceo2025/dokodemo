@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Dokodemo;
 
 public enum Mode
@@ -53,6 +55,16 @@ internal sealed class Switcher
     readonly ReclaimHotkey _hotkey = new();
     readonly ProbeTracker _probes = new();
     readonly object _gate = new();
+
+    // 操作中に相手へ送るマウスの動きをまとめる。送る順番が入れ替わらないよう、
+    // 操作中の入力 (動き・ボタン・ホイール・キー) は _sendGate の中で積む
+    readonly object _sendGate = new();
+    readonly MoveCoalescer _moves = new();
+    double _rttAvg = -1;
+
+    // 入力フックを使わずに強制復帰キーを見つける (見張りの速いスレッドだけで触る)
+    readonly HotkeyPoller _poller = new();
+    bool _pollerActive;
     readonly object _statusGate = new();
 
     // フックのスレッドとネットワークのスレッドの両方から触るのでロックする
@@ -168,10 +180,14 @@ internal sealed class Switcher
             switch (_mode)
             {
                 case Mode.Controlling:
-                    _ = Task.Run(() => Reclaim(null));
+                    _ = Task.Run(() => Reclaim(null, "強制復帰キー"));
                     return true;
                 case Mode.Controlled:
-                    _ = Task.Run(() => ReleaseFromControlled());
+                    _ = Task.Run(() =>
+                    {
+                        DiagLog.Write("強制復帰キーで、操作されている状態をやめた");
+                        ReleaseFromControlled();
+                    });
                     return true;
             }
         }
@@ -196,7 +212,7 @@ internal sealed class Switcher
         }
         Interlocked.Exchange(ref _lastActivity, Environment.TickCount64);
         if (KeyMapping.ForRemote(vk, scan, extended) is RemoteKey key)
-            _link.Send(Protocol.Key(key, up));
+            SendInOrder(Protocol.Key(key, up));
         return true;
     }
 
@@ -208,23 +224,86 @@ internal sealed class Switcher
             case Native.WM_MOUSEMOVE:
                 int dx = pt.X - _park.X, dy = pt.Y - _park.Y;
                 if (dx != 0 || dy != 0)
-                    _link.Send(Protocol.MouseMove(dx, dy));
+                {
+                    // 細かい動きはまとめて送る (MoveCoalescer)。動き始めはすぐ送る
+                    lock (_sendGate)
+                    {
+                        if (_moves.Add(dx, dy, NowMs, out int sx, out int sy))
+                            _link.Send(Protocol.MouseMove(sx, sy));
+                    }
+                }
                 break;
-            case Native.WM_LBUTTONDOWN: _link.Send(Protocol.MouseButtonMsg(MouseButton.Left, true)); break;
-            case Native.WM_LBUTTONUP: _link.Send(Protocol.MouseButtonMsg(MouseButton.Left, false)); break;
-            case Native.WM_RBUTTONDOWN: _link.Send(Protocol.MouseButtonMsg(MouseButton.Right, true)); break;
-            case Native.WM_RBUTTONUP: _link.Send(Protocol.MouseButtonMsg(MouseButton.Right, false)); break;
-            case Native.WM_MBUTTONDOWN: _link.Send(Protocol.MouseButtonMsg(MouseButton.Middle, true)); break;
-            case Native.WM_MBUTTONUP: _link.Send(Protocol.MouseButtonMsg(MouseButton.Middle, false)); break;
+            case Native.WM_LBUTTONDOWN: SendInOrder(Protocol.MouseButtonMsg(MouseButton.Left, true)); break;
+            case Native.WM_LBUTTONUP: SendInOrder(Protocol.MouseButtonMsg(MouseButton.Left, false)); break;
+            case Native.WM_RBUTTONDOWN: SendInOrder(Protocol.MouseButtonMsg(MouseButton.Right, true)); break;
+            case Native.WM_RBUTTONUP: SendInOrder(Protocol.MouseButtonMsg(MouseButton.Right, false)); break;
+            case Native.WM_MBUTTONDOWN: SendInOrder(Protocol.MouseButtonMsg(MouseButton.Middle, true)); break;
+            case Native.WM_MBUTTONUP: SendInOrder(Protocol.MouseButtonMsg(MouseButton.Middle, false)); break;
             case Native.WM_XBUTTONDOWN or Native.WM_XBUTTONUP:
                 var x = (mouseData >> 16) == 1 ? MouseButton.X1 : MouseButton.X2;
-                _link.Send(Protocol.MouseButtonMsg(x, message == Native.WM_XBUTTONDOWN));
+                SendInOrder(Protocol.MouseButtonMsg(x, message == Native.WM_XBUTTONDOWN));
                 break;
             case Native.WM_MOUSEWHEEL or Native.WM_MOUSEHWHEEL:
-                _link.Send(Protocol.MouseWheel((short)(mouseData >> 16), message == Native.WM_MOUSEHWHEEL));
+                SendInOrder(Protocol.MouseWheel((short)(mouseData >> 16), message == Native.WM_MOUSEHWHEEL));
                 break;
         }
         return true;
+    }
+
+    /// <summary>まだ送っていないマウスの動きを先に送ってから送る (クリックが動く前の位置で起きないように)。</summary>
+    void SendInOrder(byte[] frame)
+    {
+        lock (_sendGate)
+        {
+            if (_moves.TakeAll(out int sx, out int sy))
+                _link.Send(Protocol.MouseMove(sx, sy));
+            _link.Send(frame);
+        }
+    }
+
+    /// <summary>細かい間隔を測れる時計 (ミリ秒)。Environment.TickCount64 は 15ms 刻みのことがあり、まとめる間隔には粗い。</summary>
+    static long NowMs => Stopwatch.GetTimestamp() / (Stopwatch.Frequency / 1000);
+
+    /// <summary>
+    /// 見張りの速いスレッドから短い間隔で呼ばれる。操作中だけ働く。
+    /// ・まとめて送るために残っているマウスの動きを送る (止まったあとの最後の動き)
+    /// ・入力フックを使わずに強制復帰キーを見つける (フックにキーボードの入力が届かなくなっても戻れるように)
+    /// </summary>
+    public void Pump()
+    {
+        if (_mode != Mode.Controlling)
+        {
+            _pollerActive = false;
+            return;
+        }
+        lock (_sendGate)
+        {
+            if (_moves.Flush(NowMs, out int sx, out int sy))
+                _link.Send(Protocol.MouseMove(sx, sy));
+        }
+        if (!_pollerActive)
+        {
+            _poller.Reset();
+            _pollerActive = true;
+        }
+        if (_poller.Poll(Native.IsKeyDown, Environment.TickCount64))
+            Reclaim(null, "強制復帰キー (キーの状態の見張りで検出)");
+    }
+
+    /// <summary>
+    /// 付け直しても入力が入力フックを通らない (見張りが判断)。キーボードが相手に届かず、
+    /// 強制復帰キーも効かなくなっているおそれがあるので、操作をやめて手元に戻す。
+    /// </summary>
+    public void ReclaimInputLost()
+    {
+        if (_mode != Mode.Controlling)
+            return;
+        var fg = Native.ForegroundDescription();
+        bool elevated = fg.Contains("管理者: はい") || fg.Contains("管理者: おそらくはい");
+        var notice = "キーボードの入力を相手PCへ送れなくなったため、カーソルをこのPCに戻しました。";
+        if (elevated)
+            notice += "このPCで管理者として動いている画面が前面にあると送れません。Dokodemo を「管理者として実行し直す」と送れるようになります。";
+        Reclaim(notice, "入力がフックを通らない (付け直しても直らない)。" + fg);
     }
 
     /// <summary>相手が操作を受け付けられないのに端へ当てた。画面オフなら点けに行き、理由を知らせる。</summary>
@@ -252,7 +331,10 @@ internal sealed class Switcher
         }
         Interlocked.Exchange(ref _controlStart, Environment.TickCount64);
         Interlocked.Exchange(ref _lastActivity, Environment.TickCount64);
+        lock (_sendGate)
+            _moves.Reset();
         _probes.BeginSession();
+        DiagLog.Write("相手PCの操作を始めた");
         var g = _geometry;
         _park = HomePoint(g);
         Native.SetCursorPos(_park.X, _park.Y);
@@ -290,7 +372,7 @@ internal sealed class Switcher
     /// 操作をやめてカーソルを手元 (画面中央) に戻す。強制復帰キー・通信の途切れ・相手の状態の変化などで呼ばれる。
     /// どのスレッドから呼んでもよく、UI スレッドが固まっていても戻れる (カーソルを隠す窓だけは UI スレッドで消す)。
     /// </summary>
-    void Reclaim(string? notice)
+    void Reclaim(string? notice, string why)
     {
         lock (_gate)
         {
@@ -298,6 +380,7 @@ internal sealed class Switcher
                 return;
             _mode = Mode.Idle;
         }
+        DiagLog.Write($"カーソルをこのPCに戻した: {why}");
         _link.Send(Protocol.Reclaim(ReasonUser));
         // 操作中に画面の構成が変わっていても画面内に戻れるよう、戻り先はその時点で計算し直す
         EndControllingAt(HomePoint(_geometry));
@@ -331,11 +414,11 @@ internal sealed class Switcher
         {
             case Mode.Controlling:
                 if (silenceMs > SilenceLimitMs)
-                    Reclaim("相手PCとの通信が途切れたため、カーソルをこのPCに戻しました。");
+                    Reclaim("相手PCとの通信が途切れたため、カーソルをこのPCに戻しました。", $"通信が {silenceMs} ms 途切れた");
                 else if (_probes.Overdue(now))
-                    Reclaim("相手PCが応答しないため、カーソルをこのPCに戻しました。");
+                    Reclaim("相手PCが応答しないため、カーソルをこのPCに戻しました。", "相手が問い合わせに応答しない");
                 else if (local != PcState.Ready)
-                    Reclaim(null); // このPC自身が画面オフ・ロック・スリープ (ふたを閉じたなど) → 手元に戻しておく
+                    Reclaim(null, $"このPCの状態: {local}"); // このPC自身が画面オフ・ロック・スリープ (ふたを閉じたなど) → 手元に戻しておく
                 else
                 {
                     if (_probes.Next(now) is uint seq)
@@ -346,7 +429,10 @@ internal sealed class Switcher
                 break;
             case Mode.Controlled:
                 if (silenceMs > SilenceLimitMs)
+                {
+                    DiagLog.Write($"通信が {silenceMs} ms 途切れたため、操作されている状態をやめた");
                     LeaveControlled();
+                }
                 else if (local != PcState.Ready)
                     ReleaseFromControlled(ReasonNotReady, local);
                 else
@@ -430,7 +516,7 @@ internal sealed class Switcher
     public void OnLocalLayoutChanged()
     {
         if (_mode == Mode.Controlling)
-            Reclaim(null);
+            Reclaim(null, "このPCの画面の構成が変わった");
     }
 
     void OnLocalStateChanged()
@@ -440,9 +526,12 @@ internal sealed class Switcher
         if (local == PcState.Ready)
             return;
         if (_mode == Mode.Controlling)
-            Reclaim(null);
+            Reclaim(null, $"このPCの状態: {local}");
         else if (_mode == Mode.Controlled)
+        {
+            DiagLog.Write($"このPCの状態 ({local}) のため、操作されている状態をやめた");
             ReleaseFromControlled(ReasonNotReady, local);
+        }
     }
 
     void ReturnToPeer(double t)
@@ -485,6 +574,7 @@ internal sealed class Switcher
                         return;
                     _mode = Mode.Idle;
                 }
+                DiagLog.Write("相手PCからカーソルが戻ってきた");
                 EndControllingAt(_geometry.EntryPoint(Protocol.ReadPosition(payload)));
                 break;
             case MsgType.Reclaim:
@@ -504,8 +594,8 @@ internal sealed class Switcher
             case MsgType.ProbeAck:
                 var (seq, controlled) = Protocol.ReadProbeAck(payload);
                 // 相手が「操作されていない」と答えたものは返事として数えない (食い違ったままなら時間切れで戻る)
-                if (controlled)
-                    _probes.Ack(seq);
+                if (controlled && _probes.Ack(seq, Environment.TickCount64, out long rtt))
+                    OnProbeRoundTrip(rtt);
                 break;
             case MsgType.MouseMove when _mode == Mode.Controlled:
                 Interlocked.Exchange(ref _lastActivity, Environment.TickCount64);
@@ -529,8 +619,23 @@ internal sealed class Switcher
         }
     }
 
+    /// <summary>問い合わせの往復時間から回線の混み具合を見て、マウスの動きをまとめる間隔を変える。</summary>
+    void OnProbeRoundTrip(long rttMs)
+    {
+        _rttAvg = _rttAvg < 0 ? rttMs : _rttAvg * 0.7 + rttMs * 0.3;
+        int interval = MoveCoalescer.IntervalFor(_rttAvg);
+        lock (_sendGate)
+        {
+            if (interval == _moves.IntervalMs)
+                return;
+            _moves.IntervalMs = interval;
+        }
+        DiagLog.Write($"相手との往復 平均 {_rttAvg:F0} ms → マウスの動きを {interval} ms ごとにまとめて送る");
+    }
+
     void OnReclaim((byte reason, PcState state) r)
     {
+        DiagLog.Write($"相手PCから操作をやめる知らせ (理由 {r.reason}, 相手の状態 {r.state})");
         if (_mode != Mode.Controlling)
         {
             LeaveControlled();
@@ -556,7 +661,7 @@ internal sealed class Switcher
         SetPeerState(state);
         // 操作中に相手が画面オフ・ロック・スリープになった → すぐ手元に戻す
         if (state != PcState.Ready && _mode == Mode.Controlling)
-            Reclaim(JustEntered ? PcStates.BlockedNotice(state) : PcStates.ReturnedNotice(state));
+            Reclaim(JustEntered ? PcStates.BlockedNotice(state) : PcStates.ReturnedNotice(state), $"相手の状態: {state}");
     }
 
     void SetPeerState(PcState state)
@@ -604,6 +709,7 @@ internal sealed class Switcher
         // 操作側の辺の反対側から、操作側と同じ通過範囲で出入りする
         var session = _geometry.WithEdge(EdgeGeometry.Opposite(e.side), e.start, e.end);
         _session = session;
+        DiagLog.Write("相手PCから操作され始めた");
         Interlocked.Exchange(ref _lastActivity, Environment.TickCount64);
         InjectMove(session.EntryPoint(e.t));
         Interlocked.Exchange(ref _guardUntil, Environment.TickCount64 + ArrivalGuardMs);
@@ -650,6 +756,8 @@ internal sealed class Switcher
         }
         _session = null;
         SetPeerState(PcState.Unknown);
+        if (before != Mode.Idle)
+            DiagLog.Write($"切断により {before} をやめた");
         if (before == Mode.Controlling)
             EndControllingAt(HomePoint(_geometry));
         else if (before == Mode.Controlled)

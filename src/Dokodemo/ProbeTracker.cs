@@ -49,12 +49,19 @@ internal sealed class ProbeTracker
     }
 
     /// <summary>返事を受け取った。今の操作中に送ったものなら true。</summary>
-    public bool Ack(uint seq)
+    public bool Ack(uint seq) => Ack(seq, 0, out _);
+
+    /// <summary>返事を受け取った。今の操作中に送ったものなら true と、往復にかかった時間を返す。</summary>
+    public bool Ack(uint seq, long now, out long rttMs)
     {
         lock (_gate)
         {
+            rttMs = 0;
             if (seq < _sessionFirst || seq > _seq)
                 return false;
+            // 溜まりすぎて上書きされた記録は使わない
+            if (_seq - seq < Slots)
+                rttMs = Math.Max(0, now - _sentAt[seq % Slots]);
             if (seq > _acked)
                 _acked = seq;
             return true;

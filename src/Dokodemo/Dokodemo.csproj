@@ -9,7 +9,8 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AssemblyName>Dokodemo</AssemblyName>
     <RootNamespace>Dokodemo</RootNamespace>
-    <Version>1.0.1</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Version>1.0.2</Version>
     <Product>Dokodemo</Product>
     <Description>1組のマウスとキーボードで2台の Windows PC を操作するアプリ</Description>
     <Authors>openceo2025</Authors>

@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Sockets;
-using System.Threading.Channels;
 
 namespace Dokodemo;
 
@@ -215,10 +214,14 @@ public sealed class PeerLink : IDisposable
             var c = _current;
             if (c == null)
                 continue;
-            if (Environment.TickCount64 - c.LastReceived > 7000)
+            long now = Environment.TickCount64;
+            if (now - c.LastReceived > 7000)
+            {
+                DiagLog.Write("相手から 7 秒間何も届かないため、接続を切る");
                 Drop(c);
-            else
-                c.Enqueue(ping);
+            }
+            else if (now - c.LastSent >= 450)
+                c.Enqueue(ping); // ほかのものを送っている間は省く (何か届けば相手は生きていると分かる)
         }
     }
 
@@ -255,6 +258,7 @@ public sealed class PeerLink : IDisposable
         };
         conn.Closed += () => Drop(conn);
         conn.Start();
+        DiagLog.Write($"接続した: {conn.RemoteAddress}{(replaced != null ? " (同時にできた接続を入れ替え)" : "")}");
         if (replaced == null)
             Connected?.Invoke();
     }
@@ -270,22 +274,30 @@ public sealed class PeerLink : IDisposable
         }
         conn.Dispose();
         if (wasCurrent)
+        {
+            DiagLog.Write($"切断した: {conn.RemoteAddress}");
             Disconnected?.Invoke();
+        }
     }
 
     sealed class Connection : IDisposable
     {
+        /// <summary>1 回の書き込みにこれ以上かかったら、回線が詰まっていたとして記録する。</summary>
+        const int SlowWriteMs = 200;
+
         readonly TcpClient _client;
         readonly NetworkStream _stream;
         readonly Guid _peerId;
         readonly bool _initiatedByMe;
-        readonly Channel<byte[]> _outbox = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
-        readonly CancellationTokenSource _cts = new();
+        readonly Queue<byte[]> _outbox = new();
         int _closed;
+        long _lastReceived = Environment.TickCount64;
+        long _lastSent = Environment.TickCount64;
 
         public event Action<MsgType, byte[]>? Received;
         public event Action? Closed;
-        public long LastReceived { get; private set; } = Environment.TickCount64;
+        public long LastReceived => Interlocked.Read(ref _lastReceived);
+        public long LastSent => Interlocked.Read(ref _lastSent);
         public IPAddress RemoteAddress { get; }
 
         public Connection(TcpClient client, Guid peerId, bool initiatedByMe)
@@ -305,48 +317,90 @@ public sealed class PeerLink : IDisposable
             return initiator.CompareTo(acceptor) < 0;
         }
 
+        /// <summary>
+        /// 受け取りと送り出しは、それぞれ専用のスレッド (優先度やや高め) で行う。
+        /// 通話などで PC が忙しいときも、共用のスレッドの順番待ちで入力が遅れないようにするため。
+        /// </summary>
         public void Start()
         {
-            _ = ReadLoop();
-            _ = WriteLoop();
+            new Thread(ReadLoop) { IsBackground = true, Name = "PeerRead", Priority = ThreadPriority.AboveNormal }.Start();
+            new Thread(WriteLoop) { IsBackground = true, Name = "PeerWrite", Priority = ThreadPriority.AboveNormal }.Start();
         }
 
-        public void Enqueue(byte[] frame) => _outbox.Writer.TryWrite(frame);
+        public void Enqueue(byte[] frame)
+        {
+            lock (_outbox)
+            {
+                if (_closed != 0)
+                    return;
+                _outbox.Enqueue(frame);
+                if (_outbox.Count == 1)
+                    Monitor.Pulse(_outbox);
+            }
+        }
 
-        async Task ReadLoop()
+        void ReadLoop()
         {
             try
             {
+                var reader = new FrameReader();
                 while (true)
                 {
-                    var (type, payload) = await Protocol.ReadFrameAsync(_stream, _cts.Token);
-                    LastReceived = Environment.TickCount64;
-                    Received?.Invoke(type, payload);
+                    var space = reader.FreeSpace();
+                    int n = _stream.Read(space.Array!, space.Offset, space.Count);
+                    if (n <= 0)
+                        throw new EndOfStreamException();
+                    reader.Advance(n);
+                    Interlocked.Exchange(ref _lastReceived, Environment.TickCount64);
+                    // すでに届いているマウスの移動はまとめて 1 回で再現する (FrameReader)
+                    while (reader.TryRead(out var type, out var payload))
+                        Received?.Invoke(type, payload);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (_closed == 0)
+                    DiagLog.Write($"受信を終了: {ex.GetType().Name} {ex.Message}");
                 Close();
             }
         }
 
-        async Task WriteLoop()
+        void WriteLoop()
         {
+            var pending = new List<byte[]>();
+            var batch = new OutgoingBatch();
             try
             {
-                // たまっているフレームはまとめて1回で書き出す (マウスの細かい動きでパケットを乱発しない)
-                var reader = _outbox.Reader;
-                var batch = new MemoryStream();
-                while (await reader.WaitToReadAsync(_cts.Token))
+                while (true)
                 {
-                    batch.SetLength(0);
-                    while (batch.Length < 64 * 1024 && reader.TryRead(out var frame))
-                        batch.Write(frame);
-                    await _stream.WriteAsync(batch.GetBuffer().AsMemory(0, (int)batch.Length), _cts.Token);
+                    lock (_outbox)
+                    {
+                        while (_outbox.Count == 0 && _closed == 0)
+                            Monitor.Wait(_outbox);
+                        if (_closed != 0)
+                            return;
+                        while (_outbox.TryDequeue(out var f))
+                            pending.Add(f);
+                    }
+                    // たまっているフレームはまとめて 1 回で書き出す。続いたマウスの移動は 1 つに足し合わせる
+                    batch.Clear();
+                    foreach (var f in pending)
+                        batch.Add(f);
+                    pending.Clear();
+                    long t0 = Environment.TickCount64;
+                    _stream.Write(batch.Data);
+                    long now = Environment.TickCount64;
+                    Interlocked.Exchange(ref _lastSent, now);
+                    if (now - t0 >= SlowWriteMs)
+                        DiagLog.WriteThrottled("slow-write", $"送信に {now - t0} ms かかった (回線の混雑など)");
+                    if (batch.MergedMoves >= 8)
+                        DiagLog.WriteThrottled("merged", $"送信待ちのマウス移動 {batch.MergedMoves + 1} 件を 1 つにまとめた (送信が遅れていた)");
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (_closed == 0)
+                    DiagLog.Write($"送信を終了: {ex.GetType().Name} {ex.Message}");
                 Close();
             }
         }
@@ -354,14 +408,22 @@ public sealed class PeerLink : IDisposable
         void Close()
         {
             if (Interlocked.Exchange(ref _closed, 1) == 0)
+            {
+                WakeWriter();
                 Closed?.Invoke();
+            }
+        }
+
+        void WakeWriter()
+        {
+            lock (_outbox)
+                Monitor.PulseAll(_outbox);
         }
 
         public void Dispose()
         {
             Interlocked.Exchange(ref _closed, 1);
-            _cts.Cancel();
-            _outbox.Writer.TryComplete();
+            WakeWriter();
             _client.Dispose();
         }
     }

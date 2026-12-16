@@ -378,6 +378,91 @@ internal static class Native
         }
     }
 
+    // ───────── キーの状態・前面の窓 (入力フックが効かないときの見張りと記録) ─────────
+
+    [DllImport("user32.dll")]
+    static extern short GetAsyncKeyState(int vKey);
+
+    /// <summary>キーが今押されているか (入力フックを通さずに読む)。</summary>
+    public static bool IsKeyDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    [DllImport("user32.dll")]
+    static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(nint hWnd, out uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern nint OpenProcess(uint access, bool inherit, uint processId);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(nint process, uint access, out nint token);
+
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(nint handle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetTokenInformation(nint token, int infoClass, out int info, int length, out int returned);
+
+    /// <summary>
+    /// 前面の窓のアプリ名と、管理者として動いているか (記録用)。
+    /// 管理者として動いている窓が前面にあると、管理者でないアプリの入力フックにはキーボードの入力が届かない。
+    /// </summary>
+    public static string ForegroundDescription()
+    {
+        try
+        {
+            var hwnd = GetForegroundWindow();
+            if (hwnd == 0)
+                return "前面の窓なし";
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            string name;
+            try
+            {
+                using var p = System.Diagnostics.Process.GetProcessById((int)pid);
+                name = p.ProcessName;
+            }
+            catch (Exception)
+            {
+                name = "?";
+            }
+            return $"前面: {name} (pid {pid}, 管理者: {ElevationOf(pid)})";
+        }
+        catch (Exception ex)
+        {
+            return $"前面の窓を調べられない: {ex.Message}";
+        }
+    }
+
+    static string ElevationOf(uint pid)
+    {
+        const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        const uint TOKEN_QUERY = 0x0008;
+        const int TokenElevation = 20;
+        var process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (process == 0)
+            return "不明";
+        try
+        {
+            if (!OpenProcessToken(process, TOKEN_QUERY, out var token))
+                return "おそらくはい (調べる権限がない)";
+            try
+            {
+                return GetTokenInformation(token, TokenElevation, out int elevated, sizeof(int), out _)
+                    ? (elevated != 0 ? "はい" : "いいえ")
+                    : "不明";
+            }
+            finally
+            {
+                CloseHandle(token);
+            }
+        }
+        finally
+        {
+            CloseHandle(process);
+        }
+    }
+
     public static Point CursorPos()
     {
         GetCursorPos(out var p);
